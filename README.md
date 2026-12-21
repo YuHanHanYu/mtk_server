@@ -404,3 +404,121 @@ Magnus 启动 JSON 中对应字段为 `kv_cache_slots`。槽位范围限制为 1
 - 切换 `session_id` 会清理全部槽位，并重新预热。
 - 每次请求仍默认 `keep_kv_cache=true`，显式传 `false` 会清掉该次使用的槽位。
 - 响应新增字段：`mtk_cache_hit`、`mtk_cache_lane`、`mtk_reused_tokens`；日志会打印 `lane`、`reused_tokens` 和 `digest_tokens`。
+
+## 如何编译 libllmserver.so
+
+以下命令均需在项目根目录执行：
+
+```sh
+cd /Users/hanyu/Documents/sbc/端侧/mtk_server/mtk_server
+```
+
+### 环境检查
+
+确认 `ndk-build` 可用：
+
+```sh
+ndk-build --version
+```
+
+当前工程使用：
+
+- ABI：`arm64-v8a`
+- STL：`c++_shared`
+- Android API level：`31`
+- C++ 标准：`C++17`
+
+### 只修改 llmserver 代码时
+
+如果只修改了 `jni/llmserver/` 下的源码，执行增量编译即可：
+
+```sh
+ndk-build -j8
+```
+
+编译结果：
+
+```text
+libs/arm64-v8a/libllmserver.so        # 设备部署用的 stripped 库
+obj/local/arm64-v8a/libllmserver.so   # 带 debug_info 的调试库
+```
+
+同时会生成同目录下的 `main_server` 可执行文件。
+
+### 强制重新编译 libllmserver.so
+
+需要彻底重新编译时执行：
+
+```sh
+ndk-build -B -j8
+```
+
+该命令会重新编译所有 NDK 目标；若只希望确认 `llmserver` 模块的编译输入发生变化，也可以先执行常规 `ndk-build -j8`，再检查产物时间：
+
+```sh
+ls -lh libs/arm64-v8a/libllmserver.so
+```
+
+### 校验产物
+
+确认架构和导出符号：
+
+```sh
+file libs/arm64-v8a/libllmserver.so
+```
+
+确认公共入口存在：
+
+```sh
+nm -D libs/arm64-v8a/libllmserver.so | grep llmserver_
+```
+
+计算设备部署用库的哈希：
+
+```sh
+shasum -a 256 libs/arm64-v8a/libllmserver.so
+```
+
+### 完整重建依赖库
+
+如果修改了 `libcommon`、`libtokenizer`、`libmtk_llm` 或 backend，需要重建完整依赖。注意 `build_and_push_magnus.sh` 会同时通过 adb 推送并覆盖设备上的 9 个库：
+
+```sh
+./build_and_push_magnus.sh
+```
+
+USDK backend：
+
+```sh
+./build_and_push_magnus.sh --usdk
+```
+
+### 部署到设备
+
+仅更新 `libllmserver.so` 时，可手动推送：
+
+```sh
+TARGET=/data/local/tmp/magnus_mandarin_multimodal_max_basic_android_aarch64_v0.3.29.1/libs
+
+adb push libs/arm64-v8a/libllmserver.so \
+  "$TARGET/libllmserver.so"
+
+adb shell "chmod 755 $TARGET/libllmserver.so"
+```
+
+设备上的 `libmtk_llm.so` 必须与 `libllmserver.so` 使用同一套 backend 和接口版本。若更新过 `libmtk_llm.so` 或切换过标准/USDK backend，请使用完整构建脚本或重新推送对应的完整运行库。
+
+### 启动设备端服务
+
+从设备上的 Magnus 根目录启动：
+
+```sh
+adb shell 'cd /data/local/tmp/magnus_mandarin_multimodal_max_basic_android_aarch64_v0.3.29.1 && ./test_magnus.sh'
+```
+
+正常日志应包含：
+
+```text
+llmserver initialized model qwen3-1.7b-mt8391, vocab size: 151669, kv_cache_slots=2
+llmserver HTTP listening on 0.0.0.0:12081
+```
