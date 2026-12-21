@@ -116,6 +116,18 @@ LlmEngine::TokenType LlmEngine::digestPrompt(const std::vector<TokenType>& input
     return utils::argmaxFrom16bitLogits(logitsType, lastLogits, tokenizer_->vocabSize());
 }
 
+LlmEngine::TokenType LlmEngine::digestPromptIncremental(const std::vector<TokenType>& inputTokens) {
+    void* lastLogits = nullptr;
+    for (size_t i = 0; i < inputTokens.size(); ++i) {
+        SET_DUMP_INDEX(inferenceStep_++);
+        const auto logitsKind =
+            i + 1 == inputTokens.size() ? mtk::LogitsKind::LAST : mtk::LogitsKind::NONE;
+        lastLogits = mtk_llm_inference_once(runtime_, {inputTokens[i]}, logitsKind);
+    }
+    return utils::argmaxFrom16bitLogits(
+        modelOpt_.modelOutputType, lastLogits, tokenizer_->vocabSize());
+}
+
 LlmEngine::TokenType LlmEngine::autoregressiveStep(TokenType inputToken) {
     void* lastLogits = mtk_llm_inference_once(runtime_, {inputToken});
     return utils::argmaxFrom16bitLogits(
@@ -344,13 +356,16 @@ GenerateResult LlmEngine::generate(const GenerateRequest& request, const TokenCa
         }
     }
 
+    const bool incrementalHit =
+        cacheHit && modelOpt_.genTokenBatchSize == 1
+        && (cacheLanes_[laneIndex].inGenMode || modelOpt_.promptTokenBatchSize == 1);
     const size_t startTokenIndex = mtk_llm_get_token_index(runtime_);
     LOG(INFO) << "llmserver cache " << (cacheHit ? "hit" : "miss") << ": lane=" << laneIndex
               << ", cache_key=" << (requestedCacheKey.empty() ? "auto" : requestedCacheKey)
               << ", prompt_tokens=" << inputTokens.size() << ", reused_tokens=" << reusedTokens
               << ", digest_tokens=" << promptTokens.size()
-              << ", start_token_index=" << startTokenIndex
-              << ", cache_size=" << modelOpt_.cacheSize;
+              << ", start_token_index=" << startTokenIndex << ", cache_size=" << modelOpt_.cacheSize
+              << ", digest_mode=" << (incrementalHit ? "gen_incremental" : "prompt_batch");
     result.cacheHit = cacheHit;
     result.cacheLane = laneIndex;
     result.reusedTokens = reusedTokens;
@@ -364,15 +379,19 @@ GenerateResult LlmEngine::generate(const GenerateRequest& request, const TokenCa
     }
 
     TokenType outputToken = 0;
-    if (cacheLanes_[laneIndex].inGenMode)
-        swapModel(modelOpt_.promptTokenBatchSize);
-    size_t digestedPromptTokens = 0;
-    outputToken = digestPrompt(promptTokens, modelOpt_.promptTokenBatchSize, digestedPromptTokens);
-    result.promptTokens = inputTokens.size();
-
-    if (modelOpt_.promptTokenBatchSize != modelOpt_.genTokenBatchSize) {
-        swapModel(modelOpt_.genTokenBatchSize);
+    if (incrementalHit) {
+        outputToken = digestPromptIncremental(promptTokens);
+    } else {
+        if (cacheLanes_[laneIndex].inGenMode)
+            swapModel(modelOpt_.promptTokenBatchSize);
+        size_t digestedPromptTokens = 0;
+        outputToken =
+            digestPrompt(promptTokens, modelOpt_.promptTokenBatchSize, digestedPromptTokens);
+        if (modelOpt_.promptTokenBatchSize != modelOpt_.genTokenBatchSize) {
+            swapModel(modelOpt_.genTokenBatchSize);
+        }
     }
+    result.promptTokens = inputTokens.size();
 
     const size_t maxTokenLength = modelOpt_.maxTokenLength;
     utils::UTF8CharResolver utf8Resolver;

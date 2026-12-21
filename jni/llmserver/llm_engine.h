@@ -76,6 +76,7 @@ private:
     TokenizerUPtr prepareTokenizer();
     TokenType digestPrompt(const std::vector<TokenType>& inputTokens, size_t modelTokenSize,
                            size_t& promptTokens);
+    TokenType digestPromptIncremental(const std::vector<TokenType>& inputTokens);
     TokenType autoregressiveStep(TokenType inputToken);
     bool isStopToken(TokenType token) const;
     size_t commonPrefixLength(const std::vector<TokenType>& a, const std::vector<TokenType>& b) const;
