@@ -32,6 +32,7 @@ int main(int argc, char** argv) {
     std::string preformatter = "Qwen3NoInputNoThink";
     int port = 8000;
     int maxTokens = 4096;
+    int kvCacheSlots = 2;
     bool keepKvCache = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -43,6 +44,10 @@ int main(int argc, char** argv) {
         else if (arg == "--model") model = next();
         else if (arg == "--preformatter") preformatter = next();
         else if (arg == "--max-tokens") maxTokens = std::atoi(next());
+        else if (arg == "--kv-cache-slots") {
+            kvCacheSlots = std::atoi(next());
+            if (kvCacheSlots < 1) kvCacheSlots = 2;
+        }
         else if (arg == "--keep-kv-cache") keepKvCache = true;
     }
 
@@ -54,6 +59,7 @@ int main(int argc, char** argv) {
            << "\"model\":\"" << jsonEscapeArg(model) << "\","
            << "\"preformatter\":\"" << jsonEscapeArg(preformatter) << "\","
            << "\"max_tokens\":" << maxTokens << ","
+           << "\"kv_cache_slots\":" << kvCacheSlots << ","
            << "\"keep_kv_cache\":" << (keepKvCache ? "true" : "false")
            << "}";
 

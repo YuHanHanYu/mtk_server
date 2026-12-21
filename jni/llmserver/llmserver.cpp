@@ -32,6 +32,8 @@ extern "C" void llmserver_start(const char* json_params) {
     engineConfig.maxTokens = params.get("max_tokens").intValue(4096);
     engineConfig.keepKvCache = params.get("keep_kv_cache").boolValue(false);
     engineConfig.preloadSharedWeights = params.get("preload_shared_weights").boolValue(false);
+    const int kvCacheSlots = params.get("kv_cache_slots").intValue(2);
+    engineConfig.kvCacheSlots = kvCacheSlots > 0 ? static_cast<size_t>(kvCacheSlots) : 2;
 
     llmserver::ServerConfig serverConfig;
     serverConfig.host = params.get("host").stringValue("0.0.0.0");

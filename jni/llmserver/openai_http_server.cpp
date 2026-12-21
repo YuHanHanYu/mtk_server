@@ -185,10 +185,11 @@ std::string OpenAIHttpServer::completionResponse(const Json& request, bool chat,
         request.get("keepKvCache").boolValue(request.get("cache").boolValue(true)));
     gen.reset = request.get("reset").boolValue(false);
     gen.sessionId = request.get("session_id").stringValue("");
+    gen.cacheKey = request.get("cache_key").stringValue(request.get("template_id").stringValue(""));
     LOG(INFO) << "llmserver request endpoint=" << (chat ? "/v1/chat/completions" : "/v1/completions")
               << ", stream=" << stream << ", max_tokens=" << gen.maxTokens
               << ", keep_kv_cache=" << gen.keepKvCache << ", reset=" << gen.reset
-              << ", session_id=" << gen.sessionId;
+              << ", session_id=" << gen.sessionId << ", cache_key=" << gen.cacheKey;
 
     if (chat) {
         gen.prompt = chatPrompt(request.get("messages"));
@@ -247,7 +248,10 @@ std::string OpenAIHttpServer::completionResponse(const Json& request, bool chat,
     json += "}],\"usage\":{\"prompt_tokens\":" + std::to_string(result.promptTokens);
     json += ",\"completion_tokens\":" + std::to_string(result.completionTokens);
     json += ",\"total_tokens\":" + std::to_string(result.promptTokens + result.completionTokens);
-    json += "},\"mtk_token_index\":" + std::to_string(result.tokenIndex) + "}";
+    json += "},\"mtk_token_index\":" + std::to_string(result.tokenIndex);
+    json += ",\"mtk_cache_hit\":" + std::string(result.cacheHit ? "true" : "false");
+    json += ",\"mtk_cache_lane\":" + std::to_string(result.cacheLane);
+    json += ",\"mtk_reused_tokens\":" + std::to_string(result.reusedTokens) + "}";
     return httpResponse(json);
 }
 

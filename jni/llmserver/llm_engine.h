@@ -5,6 +5,7 @@
 #include "mtk_llm_options.h"
 
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -20,6 +21,7 @@ struct EngineConfig {
     size_t maxTokens = 4096;
     bool keepKvCache = false;
     bool preloadSharedWeights = false;
+    size_t kvCacheSlots = 2;
 };
 
 struct GenerateRequest {
@@ -29,6 +31,7 @@ struct GenerateRequest {
     bool keepKvCache = false;
     bool reset = false;
     std::string sessionId;
+    std::string cacheKey;
 };
 
 struct GenerateResult {
@@ -36,6 +39,18 @@ struct GenerateResult {
     size_t promptTokens = 0;
     size_t completionTokens = 0;
     size_t tokenIndex = 0;
+    size_t cacheLane = 0;
+    size_t reusedTokens = 0;
+    bool cacheHit = false;
+};
+
+struct CacheLane {
+    void* runtime = nullptr;
+    std::vector<mtk::Tokenizer::TokenType> promptTokens;
+    std::string cacheKey;
+    uint64_t lastUsed = 0;
+    bool valid = false;
+    bool inGenMode = false;
 };
 
 class LlmEngine {
@@ -66,7 +81,14 @@ private:
     size_t commonPrefixLength(const std::vector<TokenType>& a, const std::vector<TokenType>& b) const;
     bool canFitCache(size_t startTokenIndex, size_t promptTokensToDigest, size_t maxTokens) const;
     void swapModel(size_t tokenSize);
-    void resetLocked();
+    size_t allocateLane(const std::string& cacheKey) const;
+    size_t findLaneByKey(const std::string& cacheKey) const;
+    size_t findBestLane(const std::vector<TokenType>& inputTokens, size_t minPrefix) const;
+    size_t validLaneCount() const;
+    void invalidateLaneLocked(size_t laneIndex);
+    void resetRuntimeLocked();
+    void clearAllLanesLocked();
+    void releaseLocked();
 
     EngineConfig config_;
     LlmModelOptions modelOpt_;
@@ -74,12 +96,9 @@ private:
     void* runtime_ = nullptr;
     TokenizerUPtr tokenizer_;
     std::string currentSessionId_;
-    std::vector<TokenType> cachedPromptTokens_;
-    size_t cachedPromptTokenIndex_ = 0;
-    TokenType cachedFirstOutputToken_ = 0;
-    bool hasCachedFirstOutputToken_ = false;
-    bool inGenMode_ = false;
-    bool hasActiveCache_ = false;
+    std::vector<CacheLane> cacheLanes_;
+    size_t currentLane_ = std::numeric_limits<size_t>::max();
+    uint64_t useCounter_ = 0;
     size_t inferenceStep_ = 0;
     std::mutex mutex_;
 };

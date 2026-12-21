@@ -367,3 +367,40 @@ adb get-state
 - `build_and_push_magnus.sh`：面向 Magnus libs 目录的完整构建、推送和校验脚本，支持标准/USDK 模式和自定义目标目录。
 
 日常修改 `llmserver` 服务代码时，可以单独执行 `ndk-build -j8`。只有修改 `libcommon`、`libtokenizer` 或 `libmtk_llm` 源码时，才需要执行完整重建脚本。
+
+## 多 KV 槽位与前缀复用
+
+`llmserver` 现在默认初始化 2 个独立 runtime，每个 runtime 保存一套 KV、token index 和生成批次状态。这样不同 prompt 模板的 KV 不会互相覆盖，`提示词1+query` 与 `提示词2+query` 可以交替命中。
+
+可通过启动参数调整槽位数量：
+
+```text
+--kv-cache-slots 2
+```
+
+Magnus 启动 JSON 中对应字段为 `kv_cache_slots`。槽位范围限制为 1 到 8；配置多个槽位时如果模型配置包含 `sharedWeightsPaths`，服务会自动预加载并复用共享权重，减少额外内存。
+
+### 推荐请求方式：固定模板键
+
+为每个提示词模板传一个固定值，不要随 query 变化：
+
+```json
+{
+  "prompt": "提示词1+query",
+  "cache_key": "template_1",
+  "max_tokens": 256
+}
+```
+
+`cache_key` 也可以写成 `template_id`。第二次请求传 `"cache_key": "template_2"`，之后的新 query 继续分别使用这两个键，就会固定命中对应的 runtime。模板键只用于定位槽位，槽位内容仍是“模板+query”；query 变化后，服务会复用 token 公共前缀并增量 prefill。每次请求结束后，槽位会记录本轮完整 prompt 去掉最后一个 token 的前缀，因此新 query 会从模板结束后的公共前缀继续，而相同 prompt 也会复用几乎全部 KV，同时保留一次正常 prefill。
+
+### 自动模式
+
+不传 `cache_key` / `template_id` 时，服务会在前两个请求分别预热两个槽位，后续根据 token 公共前缀长度选择最合适的槽位。两个模板如果共享很长的通用指令，自动模式可能把请求归到错误槽位；业务侧能给两个模板稳定传键时优先使用显式键。
+
+### 清理与观察
+
+- `"reset": true` 会重建当前选中的槽位，不清理其他槽位。
+- 切换 `session_id` 会清理全部槽位，并重新预热。
+- 每次请求仍默认 `keep_kv_cache=true`，显式传 `false` 会清掉该次使用的槽位。
+- 响应新增字段：`mtk_cache_hit`、`mtk_cache_lane`、`mtk_reused_tokens`；日志会打印 `lane`、`reused_tokens` 和 `digest_tokens`。
