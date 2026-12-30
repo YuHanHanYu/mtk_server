@@ -10,6 +10,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace llmserver {
@@ -80,12 +81,9 @@ private:
     TokenType autoregressiveStep(TokenType inputToken);
     bool isStopToken(TokenType token) const;
     size_t commonPrefixLength(const std::vector<TokenType>& a, const std::vector<TokenType>& b) const;
-    bool canFitCache(size_t startTokenIndex, size_t promptTokensToDigest, size_t maxTokens) const;
     void swapModel(size_t tokenSize);
-    size_t allocateLane(const std::string& cacheKey) const;
-    size_t findLaneByKey(const std::string& cacheKey) const;
-    size_t findBestLane(const std::vector<TokenType>& inputTokens, size_t minPrefix) const;
-    size_t validLaneCount() const;
+    std::pair<size_t, size_t> selectLane(const std::vector<TokenType>& inputTokens,
+                                         const std::string& cacheKey) const;
     void invalidateLaneLocked(size_t laneIndex);
     void resetRuntimeLocked();
     void clearAllLanesLocked();

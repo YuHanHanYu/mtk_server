@@ -148,69 +148,43 @@ size_t LlmEngine::commonPrefixLength(const std::vector<TokenType>& a,
     return i;
 }
 
-bool LlmEngine::canFitCache(size_t startTokenIndex, size_t promptTokensToDigest,
-                            size_t maxTokens) const {
-    if (mtk_llm_is_enabled_cache_eviction(runtime_))
-        return true;
-    return startTokenIndex + promptTokensToDigest + maxTokens <= modelOpt_.cacheSize;
-}
-
 void LlmEngine::swapModel(size_t tokenSize) {
     mtk_llm_swap_model(runtime_, tokenSize);
     cacheLanes_[currentLane_].inGenMode = tokenSize == modelOpt_.genTokenBatchSize;
 }
 
-size_t LlmEngine::findLaneByKey(const std::string& cacheKey) const {
-    if (cacheKey.empty())
-        return std::numeric_limits<size_t>::max();
-    for (size_t i = 0; i < cacheLanes_.size(); ++i) {
-        if (cacheLanes_[i].valid && cacheLanes_[i].cacheKey == cacheKey)
-            return i;
-    }
-    return std::numeric_limits<size_t>::max();
-}
-
-size_t LlmEngine::findBestLane(const std::vector<TokenType>& inputTokens, size_t minPrefix) const {
-    size_t bestLane = std::numeric_limits<size_t>::max();
-    size_t bestPrefix = minPrefix ? minPrefix - 1 : 0;
+std::pair<size_t, size_t> LlmEngine::selectLane(const std::vector<TokenType>& inputTokens,
+                                                const std::string& cacheKey) const {
+    constexpr size_t kMinReusablePrefixTokens = 32;
+    size_t freeLane = cacheLanes_.size();
+    size_t lru = 0;
+    size_t bestLane = 0;
+    size_t bestPrefix = 0;
     for (size_t i = 0; i < cacheLanes_.size(); ++i) {
         const auto& lane = cacheLanes_[i];
-        if (!lane.valid)
+        if (!lane.valid) {
+            if (freeLane == cacheLanes_.size()) freeLane = i;
             continue;
+        }
+        if (lane.lastUsed < cacheLanes_[lru].lastUsed) lru = i;
+        if (lane.cacheKey != cacheKey) continue;
+
         const size_t prefix = commonPrefixLength(lane.promptTokens, inputTokens);
-        const bool moreRecent = bestLane != std::numeric_limits<size_t>::max()
-                                && lane.lastUsed > cacheLanes_[bestLane].lastUsed;
-        if (prefix >= minPrefix && (prefix > bestPrefix || (prefix == bestPrefix && moreRecent))) {
+        if (prefix == inputTokens.size() && prefix == lane.promptTokens.size())
+            return {i, prefix};
+        if (!cacheKey.empty())
+            return {i, prefix >= kMinReusablePrefixTokens ? prefix : 0};
+        if (prefix > bestPrefix ||
+            (prefix == bestPrefix && lane.lastUsed > cacheLanes_[bestLane].lastUsed)) {
             bestLane = i;
             bestPrefix = prefix;
         }
     }
-    return bestLane;
-}
 
-size_t LlmEngine::validLaneCount() const {
-    size_t count = 0;
-    for (const auto& lane : cacheLanes_)
-        count += lane.valid ? 1 : 0;
-    return count;
-}
-
-size_t LlmEngine::allocateLane(const std::string& cacheKey) const {
-    if (!cacheKey.empty()) {
-        const size_t matched = findLaneByKey(cacheKey);
-        if (matched != std::numeric_limits<size_t>::max())
-            return matched;
-    }
-    for (size_t i = 0; i < cacheLanes_.size(); ++i) {
-        if (!cacheLanes_[i].valid)
-            return i;
-    }
-    size_t victim = 0;
-    for (size_t i = 1; i < cacheLanes_.size(); ++i) {
-        if (cacheLanes_[i].lastUsed < cacheLanes_[victim].lastUsed)
-            victim = i;
-    }
-    return victim;
+    // Warm distinct prompts separately even when they share a long chat header.
+    if (freeLane < cacheLanes_.size()) return {freeLane, 0};
+    if (bestPrefix >= kMinReusablePrefixTokens) return {bestLane, bestPrefix};
+    return {lru, 0};
 }
 
 void LlmEngine::invalidateLaneLocked(size_t laneIndex) {
@@ -277,91 +251,60 @@ GenerateResult LlmEngine::generate(const GenerateRequest& request, const TokenCa
         !request.sessionId.empty() && request.sessionId != currentSessionId_;
     size_t maxTokens = request.maxTokens ? request.maxTokens : config_.maxTokens;
 
-    constexpr size_t kMinReusablePrefixTokens = 32;
-    const std::string requestedCacheKey = request.cacheKey;
     if (sessionChanged)
         clearAllLanesLocked();
-
-    size_t laneIndex = std::numeric_limits<size_t>::max();
-    size_t reusedTokens = 0;
-    bool cacheHit = false;
-
-    if (!requestedCacheKey.empty()) {
-        laneIndex = findLaneByKey(requestedCacheKey);
-        if (laneIndex != std::numeric_limits<size_t>::max() && keepCache && !request.reset) {
-            reusedTokens = commonPrefixLength(cacheLanes_[laneIndex].promptTokens, inputTokens);
-            cacheHit = reusedTokens >= kMinReusablePrefixTokens;
-        }
-    }
-    if (laneIndex == std::numeric_limits<size_t>::max() && keepCache && !request.reset
-        && requestedCacheKey.empty()) {
-        laneIndex = findBestLane(inputTokens, kMinReusablePrefixTokens);
-        if (laneIndex != std::numeric_limits<size_t>::max()) {
-            reusedTokens = commonPrefixLength(cacheLanes_[laneIndex].promptTokens, inputTokens);
-            cacheHit = reusedTokens >= kMinReusablePrefixTokens;
-        } else if (validLaneCount() < cacheLanes_.size()) {
-            laneIndex = allocateLane(requestedCacheKey);
-        }
-    }
-    if (laneIndex == std::numeric_limits<size_t>::max()) {
-        laneIndex = allocateLane(requestedCacheKey);
-    }
-    if (cacheHit && reusedTokens >= inputTokens.size() && !inputTokens.empty()) {
-        reusedTokens = inputTokens.size() - 1;
-    }
-
-    runtime_ = cacheLanes_[laneIndex].runtime;
-    currentLane_ = laneIndex;
-    if (cacheHit) {
-        const size_t tokenIndex = mtk_llm_get_token_index(runtime_);
-        if (tokenIndex > reusedTokens) {
-            mtk_llm_rollback(runtime_, tokenIndex - reusedTokens);
-        }
-    } else {
-        resetRuntimeLocked();
-    }
-
-    std::vector<TokenType> promptTokens(inputTokens.begin() + reusedTokens, inputTokens.end());
-    if (!cacheHit
-        || !canFitCache(mtk_llm_get_token_index(runtime_), promptTokens.size(), maxTokens)) {
-        if (cacheHit) {
-            LOG(WARN) << "llmserver cache hit exceeds budget, reset cache: lane=" << laneIndex
-                      << ", start=" << mtk_llm_get_token_index(runtime_)
-                      << ", suffix_tokens=" << promptTokens.size() << ", max_tokens=" << maxTokens
-                      << ", cache_size=" << modelOpt_.cacheSize;
-        }
-        resetRuntimeLocked();
-        invalidateLaneLocked(laneIndex);
-        cacheHit = false;
-        reusedTokens = 0;
-        promptTokens = inputTokens;
-    }
     if (!request.sessionId.empty())
         currentSessionId_ = request.sessionId;
 
+    auto [laneIndex, reusedTokens] = selectLane(inputTokens, request.cacheKey);
     auto& lane = cacheLanes_[laneIndex];
-    if (!mtk_llm_is_enabled_cache_eviction(runtime_)) {
-        const size_t currentTokenIndex = mtk_llm_get_token_index(runtime_);
-        if (currentTokenIndex + promptTokens.size() >= modelOpt_.cacheSize) {
-            invalidateLaneLocked(laneIndex);
-            if (error)
-                *error = "prompt exceeds cache budget";
-            return result;
-        }
-        const size_t available = modelOpt_.cacheSize - currentTokenIndex - promptTokens.size();
-        if (maxTokens > available) {
-            LOG(WARN) << "llmserver clamp max_tokens from " << maxTokens << " to " << available
-                      << " to keep token_index <= " << modelOpt_.cacheSize;
-            maxTokens = available;
-        }
+    runtime_ = lane.runtime;
+    currentLane_ = laneIndex;
+    const size_t initialIndex = runtimeOpt_.startTokenIndex;
+    const size_t promptEnd = initialIndex + inputTokens.size();
+    const bool eviction = mtk_llm_is_enabled_cache_eviction(runtime_);
+    if (promptEnd >= modelOpt_.maxTokenLength || (!eviction && promptEnd >= modelOpt_.cacheSize)) {
+        if (error)
+            *error = "prompt exceeds cache budget";
+        return result;
+    }
+    // The runtime requires token_index < maxTokenLength, even on the last decode step.
+    size_t available = modelOpt_.maxTokenLength - 1 - promptEnd;
+    if (!eviction)
+        available = std::min(available, modelOpt_.cacheSize - promptEnd);
+    if (maxTokens > available) {
+        LOG(WARN) << "llmserver clamp max_tokens from " << maxTokens << " to " << available;
+        maxTokens = available;
     }
 
-    const bool incrementalHit =
-        cacheHit && modelOpt_.genTokenBatchSize == 1
-        && (cacheLanes_[laneIndex].inGenMode || modelOpt_.promptTokenBatchSize == 1);
+    // Replay at least the final token to obtain fresh logits, even on an exact match.
+    reusedTokens = keepCache && !request.reset ? std::min(reusedTokens, inputTokens.size() - 1) : 0;
+    if (reusedTokens > 0) {
+        const size_t target = initialIndex + reusedTokens;
+        const size_t current = mtk_llm_get_token_index(runtime_);
+        if (current > modelOpt_.cacheSize) {
+            // Evicted KV cannot be recovered by rewinding the token index.
+            reusedTokens = 0;
+        } else {
+            if (current > target)
+                mtk_llm_rollback(runtime_, current - target);
+            if (mtk_llm_get_token_index(runtime_) != target) {
+                LOG(WARN) << "llmserver cache rollback mismatch: lane=" << laneIndex
+                          << ", target=" << target;
+                reusedTokens = 0;
+            }
+        }
+    }
+    const bool cacheHit = reusedTokens > 0;
+    if (!cacheHit && !sessionChanged)
+        resetRuntimeLocked();
+
+    const std::vector<TokenType> promptTokens(inputTokens.begin() + reusedTokens, inputTokens.end());
+    const bool incrementalHit = cacheHit && modelOpt_.genTokenBatchSize == 1
+                                && (lane.inGenMode || modelOpt_.promptTokenBatchSize == 1);
     const size_t startTokenIndex = mtk_llm_get_token_index(runtime_);
     LOG(INFO) << "llmserver cache " << (cacheHit ? "hit" : "miss") << ": lane=" << laneIndex
-              << ", cache_key=" << (requestedCacheKey.empty() ? "auto" : requestedCacheKey)
+              << ", cache_key=" << (request.cacheKey.empty() ? "auto" : request.cacheKey)
               << ", prompt_tokens=" << inputTokens.size() << ", reused_tokens=" << reusedTokens
               << ", digest_tokens=" << promptTokens.size()
               << ", start_token_index=" << startTokenIndex << ", cache_size=" << modelOpt_.cacheSize
@@ -370,19 +313,11 @@ GenerateResult LlmEngine::generate(const GenerateRequest& request, const TokenCa
     result.cacheLane = laneIndex;
     result.reusedTokens = reusedTokens;
 
-    const size_t stablePrefix = inputTokens.size() > 1 ? inputTokens.size() - 1 : 0;
-    lane.valid = keepCache && stablePrefix > 0;
-    lane.lastUsed = ++useCounter_;
-    if (lane.valid) {
-        lane.promptTokens.assign(inputTokens.begin(), inputTokens.begin() + stablePrefix);
-        lane.cacheKey = requestedCacheKey;
-    }
-
     TokenType outputToken = 0;
     if (incrementalHit) {
         outputToken = digestPromptIncremental(promptTokens);
     } else {
-        if (cacheLanes_[laneIndex].inGenMode)
+        if (lane.inGenMode)
             swapModel(modelOpt_.promptTokenBatchSize);
         size_t digestedPromptTokens = 0;
         outputToken =
@@ -392,6 +327,14 @@ GenerateResult LlmEngine::generate(const GenerateRequest& request, const TokenCa
         }
     }
     result.promptTokens = inputTokens.size();
+    if (keepCache && inputTokens.size() > 1 && mtk_llm_get_token_index(runtime_) == promptEnd) {
+        lane.promptTokens = std::move(inputTokens);
+        lane.cacheKey = request.cacheKey;
+        lane.lastUsed = ++useCounter_;
+        lane.valid = true;
+    } else {
+        invalidateLaneLocked(laneIndex);
+    }
 
     const size_t maxTokenLength = modelOpt_.maxTokenLength;
     utils::UTF8CharResolver utf8Resolver;
